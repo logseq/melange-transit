@@ -53,8 +53,45 @@ semantics, and `json-verbose` date values are written as ISO timestamps.
 
 ## Development
 
+This repository uses the fixed Logseq OCaml toolchain below. Do not upgrade
+these tools independently. Any toolchain change requires explicit coordinated
+approval across the Logseq OCaml repositories, then refresh `toolchain.env`,
+CI, any lockfiles, docs and caches together and rerun the build and test suite.
+
+- OCaml compiler 5.5.2
+- opam CLI 2.6.1
+- Dune 3.24.2
+- Melange 7.0.1-55
+- js_of_ocaml 6.5.0
+- js_of_ocaml-compiler 6.5.0
+
+This repository does not use `js_of_ocaml-ppx`, `dune-build-info` or
+`dune-configurator`. It has no checked-in opam lockfile or OCaml CI lane, so
+`toolchain.env` and `scripts/check-toolchain.sh` are the local drift guard.
+
+Install opam CLI 2.6.1, then create a fresh local switch and pin the build tools
+before installing dependencies:
+
 ```sh
-dune build @runtest @test/cross-runtest
+opam switch create . --no-install --yes --packages=ocaml-base-compiler.5.5.2,dune.3.24.2,melange.7.0.1-55,js_of_ocaml.6.5.0,js_of_ocaml-compiler.6.5.0
+eval "$(opam env)"
+opam install . --deps-only --with-test --yes
+npm ci
+./scripts/check-toolchain.sh
+```
+
+If the exact `melange-edn` dependencies are not published in the configured
+opam repository, install them from a matching pinned `melange-edn` checkout in
+the same switch before running the dependency command.
+
+The switch creation pins every build tool with `--no-install`, so local packages
+cannot auto-install against floating tools. If dependency solving proposes
+changing any pinned tool, stop instead of upgrading and adjust the coordinated
+toolchain first. Node.js and the locked `transit-js`
+package are required for the JavaScript backends. Build and run all tests:
+
+```sh
+dune build @runtest @test/cross-runtest -j2
 ```
 
 `@runtest` runs the fixed and QCheck-generated cases for each backend.
