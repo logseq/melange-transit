@@ -10,10 +10,9 @@ license: "MIT"
 homepage: "https://github.com/RCmerci/melange-transit"
 bug-reports: "https://github.com/RCmerci/melange-transit/issues"
 depends: [
+  "dune" {>= "3.16"}
   "ocaml" {= "5.5.2"}
-  "dune" {>= "3.16" & = "3.24.2"}
   "js_of_ocaml" {= "6.5.0"}
-  "js_of_ocaml-compiler" {= "6.5.0"}
   "melange-transit-core" {= version}
   "melange-edn-core" {= "0.5.0"}
   "melange-edn-jsoo" {= "0.5.0"}

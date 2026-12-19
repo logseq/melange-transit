@@ -53,7 +53,7 @@ semantics, and `json-verbose` date values are written as ISO timestamps.
 
 ## Development
 
-Build with opam 2.6.1 and the versions pinned in `dune-project`.
+Build with opam 2.6.1, Dune 3.24.2 and the versions pinned in `dune-project`.
 
 ```sh
 dune build @runtest @test/cross-runtest

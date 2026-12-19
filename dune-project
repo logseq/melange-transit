@@ -19,8 +19,7 @@
  (bug_reports "https://github.com/RCmerci/melange-transit/issues")
  (source (github RCmerci/melange-transit))
  (depends
-  (ocaml (= 5.5.2))
-  (dune (= 3.24.2))))
+  (ocaml (= 5.5.2))))
 
 (package
  (name melange-transit-melange)
@@ -34,7 +33,6 @@
  (source (github RCmerci/melange-transit))
  (depends
   (ocaml (= 5.5.2))
-  (dune (= 3.24.2))
   (melange (= 7.0.1-55))
   (melange-transit-core (= :version))
   (melange-edn-melange (= 0.5.0))
@@ -52,9 +50,7 @@
  (source (github RCmerci/melange-transit))
  (depends
   (ocaml (= 5.5.2))
-  (dune (= 3.24.2))
   (js_of_ocaml (= 6.5.0))
-  (js_of_ocaml-compiler (= 6.5.0))
   (melange-transit-core (= :version))
   (melange-edn-core (= 0.5.0))
   (melange-edn-jsoo (= 0.5.0))
@@ -72,7 +68,6 @@
  (source (github RCmerci/melange-transit))
  (depends
   (ocaml (= 5.5.2))
-  (dune (= 3.24.2))
   (melange-transit-core (= :version))
   (melange-edn-core (= 0.5.0))
   (melange-edn-native (= 0.5.0))
