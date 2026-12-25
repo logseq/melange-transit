@@ -181,18 +181,20 @@ module Json = struct
           else Float value)
     | FP_normal | FP_subnormal | FP_zero | FP_nan | FP_infinite -> Float value
 
-  let dedupe_entries entries =
-    let replace key value =
-      List.map (fun (existing_key, existing_value) ->
-          if existing_key = key then (existing_key, value)
-          else (existing_key, existing_value))
-    in
-    List.fold_left
-      (fun acc (key, value) ->
-        if List.exists (fun (existing_key, _) -> existing_key = key) acc then
-          replace key value acc
-        else acc @ [ (key, value) ])
-      [] entries
+  (* Duplicate keys keep their first position but use their last value.  A
+     hash table of last positions avoids the quadratic list copy for wide
+     maps while preserving that exact ordering contract. *)
+  let iter_deduped_entries entries f =
+    let last_index = Hashtbl.create 16 in
+    List.iteri
+      (fun index (key, _) -> Hashtbl.replace last_index key index)
+      entries;
+    List.iteri
+      (fun index (key, value) ->
+        match Hashtbl.find_opt last_index key with
+        | Some last_index when last_index = index -> f (key, value)
+        | Some _ | None -> ())
+      entries
 
   let key_string context value =
     let raw =
@@ -311,41 +313,41 @@ module Json = struct
           "normal-mode Transit map keys must be stringable; use cmap for compound keys"
 
   and write_map_value context buffer entries =
-    let entries = dedupe_entries entries in
+    let write_entry first write_key_value (key, value) =
+      if !first then first := false else Buffer.add_char buffer ',';
+      write_key_value key value
+    in
     if not (List.for_all (fun (key, _) -> stringable_key key) entries) then begin
       let tag = write_cache_any context "~#cmap" in
       Buffer.add_char buffer '[';
       write_json_string buffer tag;
       Buffer.add_string buffer ",[";
-      List.iteri
-        (fun index (key, value) ->
-          if index > 0 then Buffer.add_char buffer ',';
+      let first = ref true in
+      iter_deduped_entries entries
+        (write_entry first (fun key value ->
           write_value context buffer key;
           Buffer.add_char buffer ',';
-          write_value context buffer value)
-        entries;
+          write_value context buffer value));
       Buffer.add_string buffer "]]"
     end
     else if context.mode = Verbose then begin
       Buffer.add_char buffer '{';
-      List.iteri
-        (fun index (key, value) ->
-          if index > 0 then Buffer.add_char buffer ',';
+      let first = ref true in
+      iter_deduped_entries entries
+        (write_entry first (fun key value ->
           write_map_key context buffer key;
           Buffer.add_char buffer ':';
-          write_value context buffer value)
-        entries;
+          write_value context buffer value));
       Buffer.add_char buffer '}'
     end
     else begin
       Buffer.add_string buffer "[\"^ \"";
-      List.iter
+      iter_deduped_entries entries
         (fun (key, value) ->
           Buffer.add_char buffer ',';
           write_map_key context buffer key;
           Buffer.add_char buffer ',';
-          write_value context buffer value)
-        entries;
+          write_value context buffer value);
       Buffer.add_char buffer ']'
     end
 
