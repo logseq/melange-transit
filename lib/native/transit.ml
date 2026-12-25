@@ -306,7 +306,9 @@ module Json = struct
   and write_map_key context buffer key =
     match key_string context key with
     | Some key -> write_json_string buffer key
-    | None -> assert false
+    | None ->
+        invalid_arg
+          "normal-mode Transit map keys must be stringable; use cmap for compound keys"
 
   and write_map_value context buffer entries =
     let entries = dedupe_entries entries in

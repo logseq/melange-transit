@@ -15,5 +15,7 @@ module Json : sig
   val write_map_key : writer -> Buffer.t -> value -> unit
   (** Write a normal-mode map key with Transit map-key caching. Use this
       instead of [write_fragment] when callers assemble map entries manually;
-      value fragments cannot represent that key context. *)
+      value fragments cannot represent that key context. The key must be
+      stringable. Compound keys belong in Transit complex-map representation,
+      whose entries are ordinary value fragments. *)
 end
