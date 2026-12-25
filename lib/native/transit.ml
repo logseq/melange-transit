@@ -92,13 +92,16 @@ module Json = struct
     if context.mode = Verbose || not (cacheable_any text) then text
     else (
       reset_write_cache_if_full context.cache;
-      match Hashtbl.find_opt context.cache.values text with
-      | Some token -> token
-      | None ->
-          let index = context.cache.next_index in
-          context.cache.next_index <- index + 1;
-          Hashtbl.add context.cache.values text (cache_reference_token index);
-          text)
+      let token =
+        try Hashtbl.find context.cache.values text with Not_found -> ""
+      in
+      if token <> "" then token
+      else begin
+        let index = context.cache.next_index in
+        context.cache.next_index <- index + 1;
+        Hashtbl.add context.cache.values text (cache_reference_token index);
+        text
+      end)
 
   (* Keywords and symbols dominate worker responses. Looking them up by their
      original text avoids allocating the prefixed representation on every
@@ -107,14 +110,15 @@ module Json = struct
     if context.mode = Verbose || String.length text + 2 <= 3 then prefix ^ text
     else (
       reset_write_cache_if_full context.cache;
-      match Hashtbl.find_opt table text with
-      | Some token -> token
-      | None ->
-          let raw = prefix ^ text in
-          let index = context.cache.next_index in
-          context.cache.next_index <- index + 1;
-          Hashtbl.add table text (cache_reference_token index);
-          raw)
+      let token = try Hashtbl.find table text with Not_found -> "" in
+      if token <> "" then token
+      else begin
+        let raw = prefix ^ text in
+        let index = context.cache.next_index in
+        context.cache.next_index <- index + 1;
+        Hashtbl.add table text (cache_reference_token index);
+        raw
+      end)
 
   let add_read_cache_entry context entry =
     if context.next_cache_index = max_cache_entries then
