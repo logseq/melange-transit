@@ -17,7 +17,9 @@ module Json = struct
   let max_transit_int_number = 2_147_483_647.
 
   type cache = {
-    values : (string, int) Hashtbl.t;
+    values : (string, string) Hashtbl.t;
+    keyword_tokens : (string, string) Hashtbl.t;
+    symbol_tokens : (string, string) Hashtbl.t;
     mutable next_index : int;
   }
 
@@ -35,7 +37,13 @@ module Json = struct
     mutable next_cache_index : int;
   }
 
-  let make_cache () = { values = Hashtbl.create 16; next_index = 0 }
+  let make_cache () =
+    {
+      values = Hashtbl.create 16;
+      keyword_tokens = Hashtbl.create 16;
+      symbol_tokens = Hashtbl.create 16;
+      next_index = 0;
+    }
   let make_write_context mode = { mode; cache = make_cache () }
   let make_read_context () =
     { cache = Hashtbl.create 16; next_cache_index = 0 }
@@ -66,31 +74,44 @@ module Json = struct
       text;
     !value
 
-  let cacheable_token text =
-    String.length text > 3
-    &&
-    match text.[0], text.[1] with
-    | '~', (':' | '$') -> true
-    | _ -> false
-
   let cacheable_any text = String.length text > 3
+
+  let reset_write_cache_if_full cache =
+    if cache.next_index = max_cache_entries then (
+      Hashtbl.clear cache.values;
+      Hashtbl.clear cache.keyword_tokens;
+      Hashtbl.clear cache.symbol_tokens;
+      cache.next_index <- 0)
+
+  let cache_reference_token index = "^" ^ base44_encode index
 
   let write_cache_any context text =
     if context.mode = Verbose || not (cacheable_any text) then text
     else (
-      if context.cache.next_index = max_cache_entries then (
-        Hashtbl.clear context.cache.values;
-        context.cache.next_index <- 0);
+      reset_write_cache_if_full context.cache;
       match Hashtbl.find_opt context.cache.values text with
-      | Some index -> "^" ^ base44_encode index
+      | Some token -> token
       | None ->
           let index = context.cache.next_index in
           context.cache.next_index <- index + 1;
-          Hashtbl.add context.cache.values text index;
+          Hashtbl.add context.cache.values text (cache_reference_token index);
           text)
 
-  let write_cache_token context text =
-    if cacheable_token text then write_cache_any context text else text
+  (* Keywords and symbols dominate worker responses. Looking them up by their
+     original text avoids allocating the prefixed representation on every
+     cache hit while preserving the single Transit cache index sequence. *)
+  let write_prefixed_cache_token context prefix table text =
+    if context.mode = Verbose || String.length text + 2 <= 3 then prefix ^ text
+    else (
+      reset_write_cache_if_full context.cache;
+      match Hashtbl.find_opt table text with
+      | Some token -> token
+      | None ->
+          let raw = prefix ^ text in
+          let index = context.cache.next_index in
+          context.cache.next_index <- index + 1;
+          Hashtbl.add table text (cache_reference_token index);
+          raw)
 
   let add_read_cache_entry context entry =
     if context.next_cache_index = max_cache_entries then
@@ -219,31 +240,34 @@ module Json = struct
       (List.rev !selected_rev)
 
   let key_string context value =
-    let raw =
-      match value with
-      | Null -> "~_"
-      | Bool true -> "~?t"
-      | Bool false -> "~?f"
-      | String text -> escaped_string text
-      | Int value -> "~i" ^ string_of_int value
-      | Int64 value -> "~i" ^ Int64.to_string value
-      | Float value -> "~d" ^ Yojson.Safe.to_string (`Float value)
-      | Binary text -> "~b" ^ base64_encode text
-      | Keyword text -> "~:" ^ text
-      | Symbol text -> "~$" ^ text
-      | Big_decimal text -> "~f" ^ text
-      | Big_int text -> "~n" ^ text
-      | Date milliseconds ->
-          (match context.mode with
-          | Normal -> "~m" ^ Int64.to_string milliseconds
-          | Verbose -> "~t" ^ iso_of_milliseconds milliseconds)
-      | Uuid text -> "~u" ^ text
-      | Uri text -> "~r" ^ text
-      | Array _ | Map _ | Set _ | List _ | Tagged _ -> ""
-    in
     match value with
     | Array _ | Map _ | Set _ | List _ | Tagged _ -> None
-    | _ -> Some (write_cache_any context raw)
+    | Keyword text ->
+        Some (write_prefixed_cache_token context "~:" context.cache.keyword_tokens text)
+    | Symbol text ->
+        Some (write_prefixed_cache_token context "~$" context.cache.symbol_tokens text)
+    | value ->
+        let raw =
+          match value with
+          | Null -> "~_"
+          | Bool true -> "~?t"
+          | Bool false -> "~?f"
+          | String text -> escaped_string text
+          | Int value -> "~i" ^ string_of_int value
+          | Int64 value -> "~i" ^ Int64.to_string value
+          | Float value -> "~d" ^ Yojson.Safe.to_string (`Float value)
+          | Binary text -> "~b" ^ base64_encode text
+          | Big_decimal value -> "~f" ^ value
+          | Big_int value -> "~n" ^ value
+          | Date milliseconds ->
+              (match context.mode with
+              | Normal -> "~m" ^ Int64.to_string milliseconds
+              | Verbose -> "~t" ^ iso_of_milliseconds milliseconds)
+          | Uuid text -> "~u" ^ text
+          | Uri text -> "~r" ^ text
+          | Keyword _ | Symbol _ | Array _ | Map _ | Set _ | List _ | Tagged _ -> ""
+        in
+        Some (write_cache_any context raw)
 
   let stringable_key = function
     | Array _ | Map _ | Set _ | List _ | Tagged _ -> false
@@ -286,9 +310,11 @@ module Json = struct
     | Float value -> Yojson.Safe.write_float buffer value
     | Binary text -> write_json_string buffer ("~b" ^ base64_encode text)
     | Keyword text ->
-        write_json_string buffer (write_cache_token context ("~:" ^ text))
+        write_json_string buffer
+          (write_prefixed_cache_token context "~:" context.cache.keyword_tokens text)
     | Symbol text ->
-        write_json_string buffer (write_cache_token context ("~$" ^ text))
+        write_json_string buffer
+          (write_prefixed_cache_token context "~$" context.cache.symbol_tokens text)
     | Big_decimal text -> write_json_string buffer ("~f" ^ text)
     | Big_int text -> write_json_string buffer ("~n" ^ text)
     | Date milliseconds ->
