@@ -44,7 +44,8 @@ For large native documents, the backend can write fragments directly into a
 caller-provided `Buffer.t` while preserving the Transit string cache across the
 whole document. The caller owns the surrounding JSON delimiters; use
 `write_map_key` rather than `write_fragment` when assembling stringable map keys
-manually. Compound map keys need Transit complex-map representation instead:
+manually, and `write_tag` when writing a tag before streaming its representation.
+Compound map keys need Transit complex-map representation instead:
 
 ```ocaml
 let writer = Json.make_writer () in

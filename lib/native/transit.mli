@@ -12,6 +12,10 @@ module Json : sig
       delimiters. Callers own the surrounding JSON structure. Use one writer
       across all fragments of a document so cache references stay valid. *)
 
+  val write_tag : writer -> Buffer.t -> string -> unit
+  (** Write a Transit tag with write-cache handling. [tag] is the same
+      unprefixed tag used by the [Tagged] constructor. *)
+
   val write_map_key : writer -> Buffer.t -> value -> unit
   (** Write a normal-mode map key with Transit map-key caching. Use this
       instead of [write_fragment] when callers assemble map entries manually;

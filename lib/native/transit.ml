@@ -355,6 +355,9 @@ module Json = struct
 
   let write_fragment writer buffer value = write_value writer buffer value
 
+  let write_tag writer buffer tag =
+    write_json_string buffer (write_cache_any writer ("~#" ^ tag))
+
   let write_root ?mode buffer value =
     let context = make_write_context (Option.value mode ~default:Normal) in
     if is_ground value then begin
