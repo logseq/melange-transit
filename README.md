@@ -40,6 +40,21 @@ let json = Json.to_string payload
 let decoded = Json.of_string json
 ```
 
+For large native documents, the backend can write fragments directly into a
+caller-provided `Buffer.t` while preserving the Transit string cache across the
+whole document. The caller owns the surrounding JSON delimiters:
+
+```ocaml
+let writer = Json.make_writer () in
+let buffer = Buffer.create 4096 in
+Buffer.add_char buffer '[';
+Json.write_fragment writer buffer (Json.Keyword "color");
+Buffer.add_char buffer ',';
+Json.write_fragment writer buffer (Json.Keyword "color");
+Buffer.add_char buffer ']';
+let json = Buffer.contents buffer
+```
+
 Normal JSON mode uses `transit.writer("json")`. Verbose mode uses
 `transit.writer("json-verbose")`:
 
