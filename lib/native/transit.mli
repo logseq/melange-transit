@@ -11,4 +11,9 @@ module Json : sig
   (** Write one value without adding a root quote wrapper or document
       delimiters. Callers own the surrounding JSON structure. Use one writer
       across all fragments of a document so cache references stay valid. *)
+
+  val write_map_key : writer -> Buffer.t -> value -> unit
+  (** Write a normal-mode map key with Transit map-key caching. Use this
+      instead of [write_fragment] when callers assemble map entries manually;
+      value fragments cannot represent that key context. *)
 end

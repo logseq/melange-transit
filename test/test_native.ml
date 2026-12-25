@@ -16,7 +16,33 @@ let test_incremental_writer_cache () =
     (Array [ Array [ Keyword "color"; String "x" ]; Keyword "color" ])
     (of_string encoded)
 
+let test_incremental_writer_map_keys () =
+  let open Transit_native.Transit.Json in
+  let writer = make_writer () in
+  let buffer = Buffer.create 128 in
+  Buffer.add_char buffer '[';
+  Buffer.add_string buffer "[\"^ \"";
+  Buffer.add_char buffer ',';
+  write_map_key writer buffer (String "abcdef");
+  Buffer.add_char buffer ',';
+  write_fragment writer buffer (Int 1);
+  Buffer.add_string buffer "],";
+  write_fragment writer buffer (Keyword "color");
+  Buffer.add_char buffer ',';
+  write_fragment writer buffer (Keyword "color");
+  Buffer.add_char buffer ']';
+  let encoded = Buffer.contents buffer in
+  Runner.check_value "incremental map keys preserve cache indexes"
+    (Array
+       [
+         Map [ (String "abcdef", Int 1) ];
+         Keyword "color";
+         Keyword "color";
+       ])
+    (of_string encoded)
+
 let () =
   Runner.run_fixed ();
   Runner.run_random_output "native";
-  test_incremental_writer_cache ()
+  test_incremental_writer_cache ();
+  test_incremental_writer_map_keys ()

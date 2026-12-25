@@ -42,7 +42,8 @@ let decoded = Json.of_string json
 
 For large native documents, the backend can write fragments directly into a
 caller-provided `Buffer.t` while preserving the Transit string cache across the
-whole document. The caller owns the surrounding JSON delimiters:
+whole document. The caller owns the surrounding JSON delimiters; use
+`write_map_key` rather than `write_fragment` when assembling map keys manually:
 
 ```ocaml
 let writer = Json.make_writer () in
