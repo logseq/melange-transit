@@ -181,20 +181,42 @@ module Json = struct
           else Float value)
     | FP_normal | FP_subnormal | FP_zero | FP_nan | FP_infinite -> Float value
 
-  (* Duplicate keys keep their first position but use their last value.  A
-     hash table of last positions avoids the quadratic list copy for wide
-     maps while preserving that exact ordering contract. *)
+  (* Duplicate keys keep their first key representation and position but use
+     their last value.  Hash buckets only narrow the equality search; key
+     matching still uses structural equality so NaN and signed-zero behavior
+     stays identical to the original list implementation. *)
   let iter_deduped_entries entries f =
-    let last_index = Hashtbl.create 16 in
-    List.iteri
-      (fun index (key, _) -> Hashtbl.replace last_index key index)
+    let buckets = Hashtbl.create 16 in
+    let selected_rev = ref [] in
+    List.iter
+      (fun (key, value) ->
+        let hash = Hashtbl.hash key in
+        let bucket =
+          match Hashtbl.find_opt buckets hash with
+          | Some bucket -> bucket
+          | None ->
+              let bucket = ref [] in
+              Hashtbl.add buckets hash bucket;
+              bucket
+        in
+        let rec update = function
+          | [] -> false
+          | (existing_key, value_ref) :: rest ->
+              if existing_key = key then begin
+                value_ref := value;
+                true
+              end
+              else update rest
+        in
+        if not (update !bucket) then begin
+          let value_ref = ref value in
+          bucket := (key, value_ref) :: !bucket;
+          selected_rev := (key, value_ref) :: !selected_rev
+        end)
       entries;
-    List.iteri
-      (fun index (key, value) ->
-        match Hashtbl.find_opt last_index key with
-        | Some last_index when last_index = index -> f (key, value)
-        | Some _ | None -> ())
-      entries
+    List.iter
+      (fun (key, value_ref) -> f (key, !value_ref))
+      (List.rev !selected_rev)
 
   let key_string context value =
     let raw =

@@ -51,8 +51,18 @@ let test_incremental_writer_map_keys () =
        ])
     (of_string encoded)
 
+let test_duplicate_keys_keep_first_representation () =
+  let open Transit_native.Transit.Json in
+  let encoded =
+    to_string
+      (Map [ (Float 0.0, String "zero"); (Float (-0.0), String "negative-zero") ])
+  in
+  Runner.check_string "duplicate keys keep the first key representation"
+    "[\"^ \",\"~d0.0\",\"negative-zero\"]" encoded
+
 let () =
   Runner.run_fixed ();
   Runner.run_random_output "native";
   test_incremental_writer_cache ();
-  test_incremental_writer_map_keys ()
+  test_incremental_writer_map_keys ();
+  test_duplicate_keys_keep_first_representation ()
