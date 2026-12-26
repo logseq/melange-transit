@@ -556,22 +556,30 @@ module Json = struct
     then json_error parser ("invalid JSON literal, expected " ^ literal);
     parser.jp_pos <- parser.jp_pos + len
 
+  let rec json_hex_value_loop parser end_offset acc i =
+    if i > end_offset then acc
+    else
+      let digit =
+        match parser.jp_text.[i] with
+        | '0' .. '9' as c -> Char.code c - Char.code '0'
+        | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
+        | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
+        | _ -> json_error parser "invalid unicode escape"
+      in
+      json_hex_value_loop parser end_offset ((acc lsl 4) lor digit) (i + 1)
+
   let json_hex_value parser offset =
     if offset + 4 > String.length parser.jp_text then
       json_error parser "unterminated unicode escape";
-    let rec loop acc i =
-      if i > offset + 3 then acc
-      else
-        let digit =
-          match parser.jp_text.[i] with
-          | '0' .. '9' as c -> Char.code c - Char.code '0'
-          | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
-          | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
-          | _ -> json_error parser "invalid unicode escape"
-        in
-        loop ((acc lsl 4) lor digit) (i + 1)
-    in
-    loop 0 offset
+    json_hex_value_loop parser (offset + 3) 0 offset
+
+  let rec json_string_find_end parser text len i =
+    if i >= len then json_error parser "unterminated string";
+    match text.[i] with
+    | '"' -> i + 1
+    | '\\' -> -(i + 1)
+    | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
+    | _ -> json_string_find_end parser text len (i + 1)
 
   let add_utf8_raw buffer codepoint =
     if codepoint < 0x80 then Buffer.add_char buffer (Char.chr codepoint)
@@ -596,15 +604,7 @@ module Json = struct
     let text = parser.jp_text in
     let len = String.length text in
     let start = parser.jp_pos in
-    let rec find_end i =
-      if i >= len then json_error parser "unterminated string";
-      match text.[i] with
-      | '"' -> i + 1
-      | '\\' -> -(i + 1)
-      | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
-      | _ -> find_end (i + 1)
-    in
-    let end_marker = find_end start in
+    let end_marker = json_string_find_end parser text len start in
     if end_marker > 0 then begin
       let end_pos = end_marker - 1 in
       parser.jp_pos <- end_pos + 1;
@@ -881,6 +881,18 @@ module Json = struct
     | '-' | '0' .. '9' | 'N' | 'I' -> parse_json_number parser
     | _ -> json_error parser "invalid JSON value"
 
+  and[@tail_mod_cons] parse_plain_array_elements context parser =
+    let value = parse_value context parser in
+    json_skip_ws parser;
+    match json_peek parser with
+    | ',' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        value :: parse_plain_array_elements context parser
+    | ']' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        [ value ]
+    | _ -> raise (Decode_error (Printf.sprintf "expected array separator at JSON byte %d" parser.jp_pos))
+
   and parse_plain_array context parser =
     (* The opening bracket is already consumed. *)
     json_skip_ws parser;
@@ -888,45 +900,46 @@ module Json = struct
       parser.jp_pos <- parser.jp_pos + 1;
       Array []
     end
-    else begin
-      let[@tail_mod_cons] rec elements () =
-        let value = parse_value context parser in
-        json_skip_ws parser;
-        match json_peek parser with
-        | ',' ->
-            parser.jp_pos <- parser.jp_pos + 1;
-            value :: elements ()
-        | ']' ->
-            parser.jp_pos <- parser.jp_pos + 1;
-            [ value ]
-        | _ -> raise (Decode_error (Printf.sprintf "expected array separator at JSON byte %d" parser.jp_pos))
-      in
-      Array (elements ())
-    end
+    else Array (parse_plain_array_elements context parser)
 
   and parse_map_key_value context parser =
     json_skip_ws parser;
     if json_peek parser = '"' then decode_map_key context (parse_json_string parser)
     else parse_value context parser
 
+  and[@tail_mod_cons] parse_string_key_map_entries context parser =
+    let key = parse_map_key_value context parser in
+    json_skip_ws parser;
+    json_expect parser ',';
+    let value = parse_value context parser in
+    json_skip_ws parser;
+    match json_peek parser with
+    | ',' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (key, value) :: parse_string_key_map_entries context parser
+    | ']' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        [ key, value ]
+    | _ -> raise (Decode_error (Printf.sprintf "expected map separator at JSON byte %d" parser.jp_pos))
+
   and parse_string_key_map context parser =
     (* The array marker [^ ] is already consumed. *)
-    let[@tail_mod_cons] rec entries () =
-      let key = parse_map_key_value context parser in
-      json_skip_ws parser;
-      json_expect parser ',';
-      let value = parse_value context parser in
-      json_skip_ws parser;
-      match json_peek parser with
-      | ',' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          (key, value) :: entries ()
-      | ']' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          [ key, value ]
-      | _ -> raise (Decode_error (Printf.sprintf "expected map separator at JSON byte %d" parser.jp_pos))
-    in
-    Map (entries ())
+    Map (parse_string_key_map_entries context parser)
+
+  and[@tail_mod_cons] parse_flat_map_entries context parser =
+    let key = parse_value context parser in
+    json_skip_ws parser;
+    json_expect parser ',';
+    let value = parse_value context parser in
+    json_skip_ws parser;
+    match json_peek parser with
+    | ',' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (key, value) :: parse_flat_map_entries context parser
+    | ']' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        [ key, value ]
+    | _ -> raise (Decode_error (Printf.sprintf "expected cmap separator at JSON byte %d" parser.jp_pos))
 
   and parse_flat_map context parser =
     (* Used by ~#cmap: keys are regular transit values. *)
@@ -935,24 +948,7 @@ module Json = struct
       parser.jp_pos <- parser.jp_pos + 1;
       Map []
     end
-    else begin
-      let[@tail_mod_cons] rec entries () =
-        let key = parse_value context parser in
-        json_skip_ws parser;
-        json_expect parser ',';
-        let value = parse_value context parser in
-        json_skip_ws parser;
-        match json_peek parser with
-        | ',' ->
-            parser.jp_pos <- parser.jp_pos + 1;
-            (key, value) :: entries ()
-        | ']' ->
-            parser.jp_pos <- parser.jp_pos + 1;
-            [ key, value ]
-        | _ -> raise (Decode_error (Printf.sprintf "expected cmap separator at JSON byte %d" parser.jp_pos))
-      in
-      Map (entries ())
-    end
+    else Map (parse_flat_map_entries context parser)
 
   and parse_tagged_array_value context parser tag =
     json_skip_ws parser;
@@ -993,19 +989,7 @@ module Json = struct
 
   and parse_array_tail context parser =
     (* Parse one or more array elements through the closing bracket. *)
-    let[@tail_mod_cons] rec elements () =
-      let value = parse_value context parser in
-      json_skip_ws parser;
-      match json_peek parser with
-      | ',' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          value :: elements ()
-      | ']' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          [ value ]
-      | _ -> raise (Decode_error (Printf.sprintf "expected array separator at JSON byte %d" parser.jp_pos))
-    in
-    elements ()
+    parse_plain_array_elements context parser
 
   and parse_cache_tag_array context parser after_open array_open tag =
     json_skip_ws parser;
@@ -1154,25 +1138,25 @@ module Json = struct
           parse_object_entries context parser
     end
 
+  and[@tail_mod_cons] parse_object_entry_list context parser =
+    let key = parse_json_string parser in
+    json_skip_ws parser;
+    json_expect parser ':';
+    let key = decode_map_key context key in
+    let value = parse_value context parser in
+    json_skip_ws parser;
+    match json_peek parser with
+    | ',' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        json_skip_ws parser;
+        (key, value) :: parse_object_entry_list context parser
+    | '}' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        [ key, value ]
+    | _ -> raise (Decode_error (Printf.sprintf "expected object separator at JSON byte %d" parser.jp_pos))
+
   and parse_object_entries context parser =
-    let[@tail_mod_cons] rec entries () =
-      let key = parse_json_string parser in
-      json_skip_ws parser;
-      json_expect parser ':';
-      let key = decode_map_key context key in
-      let value = parse_value context parser in
-      json_skip_ws parser;
-      match json_peek parser with
-      | ',' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          json_skip_ws parser;
-          (key, value) :: entries ()
-      | '}' ->
-          parser.jp_pos <- parser.jp_pos + 1;
-          [ key, value ]
-      | _ -> raise (Decode_error (Printf.sprintf "expected object separator at JSON byte %d" parser.jp_pos))
-    in
-    Map (entries ())
+    Map (parse_object_entry_list context parser)
 
   let direct_of_string text =
     protect_decode (fun () ->
