@@ -556,18 +556,19 @@ module Json = struct
   let json_hex_value parser offset =
     if offset + 4 > String.length parser.jp_text then
       json_error parser "unterminated unicode escape";
-    let value = ref 0 in
-    for i = offset to offset + 3 do
-      let digit =
-        match parser.jp_text.[i] with
-        | '0' .. '9' as c -> Char.code c - Char.code '0'
-        | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
-        | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
-        | _ -> json_error parser "invalid unicode escape"
-      in
-      value := (!value lsl 4) lor digit
-    done;
-    !value
+    let rec loop acc i =
+      if i > offset + 3 then acc
+      else
+        let digit =
+          match parser.jp_text.[i] with
+          | '0' .. '9' as c -> Char.code c - Char.code '0'
+          | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
+          | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
+          | _ -> json_error parser "invalid unicode escape"
+        in
+        loop ((acc lsl 4) lor digit) (i + 1)
+    in
+    loop 0 offset
 
   let add_utf8_raw buffer codepoint =
     if codepoint < 0x80 then Buffer.add_char buffer (Char.chr codepoint)
@@ -595,24 +596,23 @@ module Json = struct
     let rec find_end i =
       if i >= len then json_error parser "unterminated string";
       match text.[i] with
-      | '"' -> `Plain i
-      | '\\' -> `Escaped i
+      | '"' -> i + 1
+      | '\\' -> -(i + 1)
       | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
       | _ -> find_end (i + 1)
     in
-    match find_end start with
-    | `Plain end_pos ->
-        parser.jp_pos <- end_pos + 1;
-        String.sub text start (end_pos - start)
-    | `Escaped first_escape ->
+    let end_marker = find_end start in
+    if end_marker > 0 then begin
+      let end_pos = end_marker - 1 in
+      parser.jp_pos <- end_pos + 1;
+      String.sub text start (end_pos - start)
+    end
+    else begin
+      let first_escape = (-end_marker) - 1 in
         let buffer = Buffer.create ((first_escape - start) + 16) in
         let flush_chunk chunk_start end_pos =
           if end_pos > chunk_start then
             Buffer.add_substring buffer text chunk_start (end_pos - chunk_start)
-        in
-        let parse_unicode_escape pos =
-          let code = json_hex_value parser pos in
-          pos + 4, code
         in
         let rec loop i chunk_start =
           if i >= len then json_error parser "unterminated string";
@@ -635,13 +635,15 @@ module Json = struct
                 | 'r' -> Buffer.add_char buffer '\r'; i + 2
                 | 't' -> Buffer.add_char buffer '\t'; i + 2
                 | 'u' ->
-                    let after_high, code = parse_unicode_escape (i + 2) in
+                    let code = json_hex_value parser (i + 2) in
+                    let after_high = i + 6 in
                     if code >= 0xD800 && code <= 0xDBFF then begin
                       if after_high + 1 >= len
                          || text.[after_high] <> '\\'
                          || text.[after_high + 1] <> 'u'
                       then json_error parser "missing low surrogate escape";
-                      let after_low, low = parse_unicode_escape (after_high + 2) in
+                      let low = json_hex_value parser (after_high + 2) in
+                      let after_low = after_high + 6 in
                       if low < 0xDC00 || low > 0xDFFF then
                         json_error parser "invalid low surrogate escape";
                       let codepoint =
@@ -663,6 +665,7 @@ module Json = struct
           | _ -> loop (i + 1) chunk_start
         in
         loop first_escape start
+    end
 
   let parse_json_number parser =
     let text = parser.jp_text in
@@ -695,42 +698,61 @@ module Json = struct
       else json_error parser "invalid number"
     end
     else begin
-      let floating = ref false in
-      if (not (json_eof parser)) && json_peek parser = '.' then begin
-        floating := true;
-        parser.jp_pos <- parser.jp_pos + 1;
-        let fraction_start = parser.jp_pos in
-        while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
-          parser.jp_pos <- parser.jp_pos + 1
-        done;
-        if parser.jp_pos = fraction_start then json_error parser "invalid number fraction"
-      end;
-      if (not (json_eof parser)) && (json_peek parser = 'e' || json_peek parser = 'E') then begin
-        floating := true;
-        parser.jp_pos <- parser.jp_pos + 1;
-        if json_peek parser = '+' || json_peek parser = '-' then
+      let floating =
+        if (not (json_eof parser)) && json_peek parser = '.' then begin
           parser.jp_pos <- parser.jp_pos + 1;
-        let exponent_start = parser.jp_pos in
-        while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
-          parser.jp_pos <- parser.jp_pos + 1
-        done;
-        if parser.jp_pos = exponent_start then json_error parser "invalid number exponent"
-      end;
-      let token = String.sub text start (parser.jp_pos - start) in
-      if !floating then (
-        match float_of_string_opt token with
-        | Some value -> number_value value
-        | None -> json_error parser "invalid float")
-      else (
-        match int_of_string_opt token with
-        | Some value
-          when value >= (-2_147_483_647) - 1 && value <= 2_147_483_647 ->
-            Int value
-        | Some value -> number_value (Float.of_int value)
-        | None -> (
-            match float_of_string_opt token with
-            | Some value -> number_value value
-            | None -> json_error parser "invalid integer"))
+          let fraction_start = parser.jp_pos in
+          while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
+            parser.jp_pos <- parser.jp_pos + 1
+          done;
+          if parser.jp_pos = fraction_start then json_error parser "invalid number fraction";
+          true
+        end
+        else false
+      in
+      let floating =
+        if (not (json_eof parser)) && (json_peek parser = 'e' || json_peek parser = 'E') then begin
+          parser.jp_pos <- parser.jp_pos + 1;
+          if json_peek parser = '+' || json_peek parser = '-' then
+            parser.jp_pos <- parser.jp_pos + 1;
+          let exponent_start = parser.jp_pos in
+          while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
+            parser.jp_pos <- parser.jp_pos + 1
+          done;
+          if parser.jp_pos = exponent_start then json_error parser "invalid number exponent";
+          true
+        end
+        else floating
+      in
+      let digit_count = parser.jp_pos - digit_start in
+      if (not floating) && digit_count <= 9 then begin
+        let rec small_int acc i =
+          if i >= parser.jp_pos then acc
+          else
+            small_int
+              ((acc * 10) + Char.code text.[i] - Char.code '0')
+              (i + 1)
+        in
+        let magnitude = small_int 0 digit_start in
+        Int (if text.[start] = '-' then -magnitude else magnitude)
+      end
+      else begin
+        let token = String.sub text start (parser.jp_pos - start) in
+        if floating then (
+          match float_of_string_opt token with
+          | Some value -> number_value value
+          | None -> json_error parser "invalid float")
+        else (
+          match int_of_string_opt token with
+          | Some value
+            when value >= (-2_147_483_647) - 1 && value <= 2_147_483_647 ->
+              Int value
+          | Some value -> number_value (Float.of_int value)
+          | None -> (
+              match float_of_string_opt token with
+              | Some value -> number_value value
+              | None -> json_error parser "invalid integer"))
+      end
     end
 
   let copy_read_context context =
