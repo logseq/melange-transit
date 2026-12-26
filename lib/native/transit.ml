@@ -670,6 +670,10 @@ module Json = struct
         loop first_escape start
     end
 
+  let rec json_small_int text stop acc i =
+    if i >= stop then acc
+    else json_small_int text stop ((acc * 10) + Char.code text.[i] - Char.code '0') (i + 1)
+
   let parse_json_number parser =
     let text = parser.jp_text in
     let len = String.length text in
@@ -729,14 +733,7 @@ module Json = struct
       in
       let digit_count = parser.jp_pos - digit_start in
       if (not floating) && digit_count <= 9 then begin
-        let rec small_int acc i =
-          if i >= parser.jp_pos then acc
-          else
-            small_int
-              ((acc * 10) + Char.code text.[i] - Char.code '0')
-              (i + 1)
-        in
-        let magnitude = small_int 0 digit_start in
+        let magnitude = json_small_int text parser.jp_pos 0 digit_start in
         Int (if text.[start] = '-' then -magnitude else magnitude)
       end
       else begin
