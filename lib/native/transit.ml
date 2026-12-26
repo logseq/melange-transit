@@ -969,7 +969,6 @@ module Json = struct
     end
     else begin
       let object_start = parser.jp_pos in
-      let snapshot = copy_read_context context in
       let first_key = parse_json_string parser in
       json_skip_ws parser;
       json_expect parser ':';
@@ -982,6 +981,7 @@ module Json = struct
       in
       match verbose_tag with
       | Some tag ->
+          let snapshot = copy_read_context context in
           let value = parse_verbose_tagged_value context parser tag in
           json_skip_ws parser;
           if json_peek parser = '}' then begin
@@ -994,7 +994,6 @@ module Json = struct
             parse_object_entries context parser
           end
       | None ->
-          restore_read_context context snapshot;
           parser.jp_pos <- object_start;
           parse_object_entries context parser
     end
