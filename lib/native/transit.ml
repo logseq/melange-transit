@@ -763,6 +763,44 @@ module Json = struct
     Hashtbl.iter (Hashtbl.add context.cache) cache;
     context.next_cache_index <- next_index
 
+  let array_tail_has_exactly_two_elements text start =
+    (* [start] is just after the first array element. Count only top-level
+       commas through the matching close; exactly one means the array has the
+       two-element tagged-frame shape. This is a lexical lookahead only, so it
+       has no Transit cache side effects. *)
+    let len = String.length text in
+    let depth = ref 1 in
+    let commas = ref 0 in
+    let i = ref start in
+    let string_open = ref false in
+    while !depth > 0 && !i < len && !commas < 2 do
+      if !string_open then begin
+        match text.[!i] with
+        | '\\' -> i := min len (!i + 2)
+        | '"' ->
+            string_open := false;
+            i := !i + 1
+        | _ -> i := !i + 1
+      end
+      else begin
+        match text.[!i] with
+        | '"' ->
+            string_open := true;
+            i := !i + 1
+        | '[' | '{' ->
+            depth := !depth + 1;
+            i := !i + 1
+        | ']' | '}' ->
+            depth := !depth - 1;
+            i := !i + 1
+        | ',' ->
+            if !depth = 1 then commas := !commas + 1;
+            i := !i + 1
+        | _ -> i := !i + 1
+      end
+    done;
+    !depth = 0 && !commas = 1
+
   let rec parse_value context parser =
     json_skip_ws parser;
     if json_eof parser then json_error parser "unexpected end of input";
@@ -829,6 +867,51 @@ module Json = struct
     in
     Map (entries ())
 
+  and parse_flat_map context parser =
+    (* Used by ~#cmap: keys are regular transit values. *)
+    json_skip_ws parser;
+    if json_peek parser = ']' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      Map []
+    end
+    else begin
+      let[@tail_mod_cons] rec entries () =
+        let key = parse_value context parser in
+        json_skip_ws parser;
+        json_expect parser ',';
+        let value = parse_value context parser in
+        json_skip_ws parser;
+        match json_peek parser with
+        | ',' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            (key, value) :: entries ()
+        | ']' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            [ key, value ]
+        | _ -> raise (Decode_error (Printf.sprintf "expected cmap separator at JSON byte %d" parser.jp_pos))
+      in
+      Map (entries ())
+    end
+
+  and parse_tagged_array_value context parser tag =
+    json_skip_ws parser;
+    match tag, json_peek parser with
+    | "~#set", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> Set values
+         | _ -> assert false)
+    | "~#list", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> List values
+         | _ -> assert false)
+    | "~#cmap", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        parse_flat_map context parser
+    | _ ->
+        Tagged (String.sub tag 2 (String.length tag - 2), parse_value context parser)
+
   and tagged_array_value tag value =
     match tag, value with
     | "~#'", value -> value
@@ -863,30 +946,45 @@ module Json = struct
     in
     elements ()
 
-  and parse_cache_tag_array context parser tag =
-    (* Cache references do not write to the read cache. Parse the remaining
-       elements once, then use the element count to decide whether this is a
-       tagged frame or a plain array whose first element is the cached tag
-       string. *)
+  and parse_cache_tag_array context parser after_open tag =
     json_skip_ws parser;
-    match json_peek parser with
-    | ']' ->
-        parser.jp_pos <- parser.jp_pos + 1;
-        Array [ String tag ]
-    | ',' ->
-        parser.jp_pos <- parser.jp_pos + 1;
-        (match parse_array_tail context parser with
-         | [ value ] -> tagged_array_value tag value
-         | values -> Array (String tag :: values))
-    | _ -> json_error parser "expected array separator"
+    if tag = "~#set" || tag = "~#list" || tag = "~#cmap" then begin
+      if array_tail_has_exactly_two_elements parser.jp_text parser.jp_pos then begin
+        json_expect parser ',';
+        let value = parse_tagged_array_value context parser tag in
+        json_skip_ws parser;
+        json_expect parser ']';
+        value
+      end
+      else begin
+        parser.jp_pos <- after_open;
+        parse_plain_array context parser
+      end
+    end
+    else begin
+      (* Cache references do not write to the read cache. Parse the remaining
+         elements once, then use the element count to decide whether this is a
+         tagged frame or a plain array whose first element is the cached tag
+         string. *)
+      match json_peek parser with
+      | ']' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          Array [ String tag ]
+      | ',' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          (match parse_array_tail context parser with
+           | [ value ] -> tagged_array_value tag value
+           | values -> Array (String tag :: values))
+      | _ -> json_error parser "expected array separator"
+    end
 
   and parse_raw_tagged_array context parser tag =
     json_skip_ws parser;
     json_expect parser ',';
-    let value = parse_value context parser in
+    let value = parse_tagged_array_value context parser tag in
     json_skip_ws parser;
     json_expect parser ']';
-    tagged_array_value tag value
+    value
 
   and parse_array context parser =
     json_expect parser '[';
@@ -925,7 +1023,7 @@ module Json = struct
       then parse_raw_tagged_array context parser (read_cache_tag context first)
       else if String.length first > 1 && Char.equal first.[0] '^' then
         match array_tag context first with
-        | Some tag -> parse_cache_tag_array context parser tag
+        | Some tag -> parse_cache_tag_array context parser after_open tag
         | None ->
             parser.jp_pos <- after_open;
             parse_plain_array context parser
@@ -936,8 +1034,25 @@ module Json = struct
     end
 
   and parse_verbose_tagged_value context parser tag =
-    let value = parse_value context parser in
-    tagged_array_value tag value
+    json_skip_ws parser;
+    match tag, json_peek parser with
+    | "~#'", _ -> parse_value context parser
+    | "~#set", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> Set values
+         | _ -> assert false)
+    | "~#list", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> List values
+         | _ -> assert false)
+    | "~#cmap", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        parse_flat_map context parser
+    | _ when String.length tag > 2 ->
+        Tagged (String.sub tag 2 (String.length tag - 2), parse_value context parser)
+    | _ -> decode_error ("invalid Transit verbose tag: " ^ tag)
 
   and parse_object context parser =
     json_expect parser '{';
