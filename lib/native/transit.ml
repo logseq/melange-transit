@@ -58,21 +58,22 @@ module Json = struct
     let rest = index / 44 in
     if rest = 0 then String.make 1 digit else base44_encode rest ^ String.make 1 digit
 
+  (* The alphabet is the contiguous ASCII range ['0'..'[']. Decode it
+     arithmetically: cache references are repeated for nearly every keyword in
+     storage payloads, and the previous per-character recursive lookup allocated
+     a closure for each digit. *)
   let base44_decode text =
-    let value_of_char char =
-      let rec loop index =
-        if index = String.length base44_digits then
-          decode_error ("invalid Transit cache code: " ^ text)
-        else if Char.equal base44_digits.[index] char then index
-        else loop (index + 1)
-      in
-      loop 0
+    let len = String.length text in
+    let rec loop acc index =
+      if index >= len then acc
+      else begin
+        let digit = Char.code text.[index] - Char.code '0' in
+        if digit < 0 || digit >= 44 then
+          decode_error ("invalid Transit cache code: " ^ text);
+        loop ((acc * 44) + digit) (index + 1)
+      end
     in
-    let value = ref 0 in
-    String.iter
-      (fun char -> value := (!value * 44) + value_of_char char)
-      text;
-    !value
+    loop 0 0
 
   let cacheable_any text = String.length text > 3
 
