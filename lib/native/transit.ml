@@ -62,18 +62,16 @@ module Json = struct
      arithmetically: cache references are repeated for nearly every keyword in
      storage payloads, and the previous per-character recursive lookup allocated
      a closure for each digit. *)
-  let base44_decode text =
-    let len = String.length text in
-    let rec loop acc index =
-      if index >= len then acc
-      else begin
-        let digit = Char.code text.[index] - Char.code '0' in
-        if digit < 0 || digit >= 44 then
-          decode_error ("invalid Transit cache code: " ^ text);
-        loop ((acc * 44) + digit) (index + 1)
-      end
-    in
-    loop 0 0
+  let rec base44_decode_loop text len acc index =
+    if index >= len then acc
+    else begin
+      let digit = Char.code text.[index] - Char.code '0' in
+      if digit < 0 || digit >= 44 then
+        decode_error ("invalid Transit cache code: " ^ text);
+      base44_decode_loop text len ((acc * 44) + digit) (index + 1)
+    end
+
+  let base44_decode text = base44_decode_loop text (String.length text) 0 0
 
   let cacheable_any text = String.length text > 3
 
