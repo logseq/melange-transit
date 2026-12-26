@@ -438,18 +438,20 @@ module Json = struct
   let decode_cache_ref context text =
     let index_text = String.sub text 1 (String.length text - 1) in
     let index = base44_decode index_text in
-    match Hashtbl.find_opt context.cache index with
-    | Some (Cached_value value) -> value
-    | Some (Cached_tag tag) -> String tag
-    | None -> decode_error ("unknown Transit cache code: " ^ text)
+    try
+      match Hashtbl.find context.cache index with
+      | Cached_value value -> value
+      | Cached_tag tag -> String tag
+    with Not_found -> decode_error ("unknown Transit cache code: " ^ text)
 
   let decode_cache_tag_ref context text =
     let index_text = String.sub text 1 (String.length text - 1) in
     let index = base44_decode index_text in
-    match Hashtbl.find_opt context.cache index with
-    | Some (Cached_tag tag) -> Some tag
-    | Some (Cached_value _) -> None
-    | None -> decode_error ("unknown Transit cache code: " ^ text)
+    try
+      match Hashtbl.find context.cache index with
+      | Cached_tag tag -> Some tag
+      | Cached_value _ -> None
+    with Not_found -> decode_error ("unknown Transit cache code: " ^ text)
 
   let decode_tagged_string ?(cache_token = true) context text =
     let len = String.length text in
