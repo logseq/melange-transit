@@ -496,77 +496,7 @@ module Json = struct
       | 'c' -> String rep
       | _ -> decode_error ("unsupported Transit tag: " ^ text)
 
-  let rec value_of_yojson context = function
-    | `Null -> Null
-    | `Bool value -> Bool value
-    | `Int value -> number_value (Float.of_int value)
-    | `Intlit value -> transit_int value
-    | `Float value -> number_value value
-    | `String text -> decode_tagged_string context text
-    | `List values -> value_of_array context values
-    | `Assoc [ (tag, value) ]
-      when String.length tag > 2
-           && Char.equal tag.[0] '~'
-           && Char.equal tag.[1] '#' ->
-        verbose_tagged_value context tag value
-    | `Assoc entries ->
-        Map
-          (List.map
-             (fun (key, value) ->
-               let key = decode_map_key context key in
-               let value = value_of_yojson context value in
-               (key, value))
-             entries)
-    | `Tuple _ | `Variant _ ->
-        decode_error "Transit JSON must be standard JSON"
-
-  and value_of_array context = function
-    | [ `String "~#'"; value ] -> value_of_yojson context value
-    | `String "^ " :: values -> map_of_string_key_flat_array context values
-    | [ `String raw_tag; value ] -> (
-        match array_tag context raw_tag with
-        | Some tag -> tagged_array_value context tag value
-        | None ->
-            let first = value_of_yojson context (`String raw_tag) in
-            let second = value_of_yojson context value in
-            Array [ first; second ])
-    | values -> Array (List.map (value_of_yojson context) values)
-
-  and tagged_array_value context tag value =
-    match tag, value with
-    | "~#set", `List values -> Set (List.map (value_of_yojson context) values)
-    | "~#list", `List values -> List (List.map (value_of_yojson context) values)
-    | "~#cmap", `List values -> map_of_flat_array context values
-    | _ ->
-        Tagged (String.sub tag 2 (String.length tag - 2), value_of_yojson context value)
-
-  and map_of_flat_array context values =
-    let rec loop acc = function
-      | [] -> Map (List.rev acc)
-      | key :: value :: rest ->
-          let key = value_of_yojson context key in
-          let value = value_of_yojson context value in
-          loop ((key, value) :: acc) rest
-      | [ _ ] -> decode_error "Transit map expects an even number of entries"
-    in
-    loop [] values
-
-  and map_of_string_key_flat_array context values =
-    let rec loop acc = function
-      | [] -> Map (List.rev acc)
-      | `String key :: value :: rest ->
-          let key = decode_map_key context key in
-          let value = value_of_yojson context value in
-          loop ((key, value) :: acc) rest
-      | key :: value :: rest ->
-          let key = value_of_yojson context key in
-          let value = value_of_yojson context value in
-          loop ((key, value) :: acc) rest
-      | [ _ ] -> decode_error "Transit map expects an even number of entries"
-    in
-    loop [] values
-
-  and array_tag context tag =
+  let array_tag context tag =
     if String.length tag > 1 && Char.equal tag.[0] '^' then
       decode_cache_tag_ref context tag
     else if
@@ -576,7 +506,7 @@ module Json = struct
     then Some (read_cache_tag context tag)
     else None
 
-  and decode_map_key context key =
+  let decode_map_key context key =
     let len = String.length key in
     if
       len > 1
@@ -593,17 +523,502 @@ module Json = struct
       let value = decode_tagged_string ~cache_token:false context key in
       read_cache_value context key value
 
-  and verbose_tagged_value context tag value =
-    match tag, value with
-    | "~#'", value -> value_of_yojson context value
-    | "~#set", `List values -> Set (List.map (value_of_yojson context) values)
-    | "~#list", `List values -> List (List.map (value_of_yojson context) values)
-    | "~#cmap", `List values -> map_of_flat_array context values
+  type json_parser = { jp_text : string; mutable jp_pos : int }
+
+  let json_error parser message =
+    decode_error (Printf.sprintf "%s at JSON byte %d" message parser.jp_pos)
+
+  let json_eof parser = parser.jp_pos >= String.length parser.jp_text
+
+  let json_peek parser =
+    if json_eof parser then '\000' else parser.jp_text.[parser.jp_pos]
+
+  let rec json_skip_ws parser =
+    if not (json_eof parser) then
+      match json_peek parser with
+      | ' ' | '\t' | '\n' | '\r' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          json_skip_ws parser
+      | _ -> ()
+
+  let json_expect parser expected =
+    if json_eof parser || parser.jp_text.[parser.jp_pos] <> expected then
+      json_error parser (Printf.sprintf "expected %C" expected)
+    else parser.jp_pos <- parser.jp_pos + 1
+
+  let json_expect_literal parser literal =
+    let len = String.length literal in
+    if parser.jp_pos + len > String.length parser.jp_text
+       || String.sub parser.jp_text parser.jp_pos len <> literal
+    then json_error parser ("invalid JSON literal, expected " ^ literal);
+    parser.jp_pos <- parser.jp_pos + len
+
+  let json_hex_value parser offset =
+    if offset + 4 > String.length parser.jp_text then
+      json_error parser "unterminated unicode escape";
+    let value = ref 0 in
+    for i = offset to offset + 3 do
+      let digit =
+        match parser.jp_text.[i] with
+        | '0' .. '9' as c -> Char.code c - Char.code '0'
+        | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
+        | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
+        | _ -> json_error parser "invalid unicode escape"
+      in
+      value := (!value lsl 4) lor digit
+    done;
+    !value
+
+  let add_utf8_raw buffer codepoint =
+    if codepoint < 0x80 then Buffer.add_char buffer (Char.chr codepoint)
+    else if codepoint < 0x800 then begin
+      Buffer.add_char buffer (Char.chr (0xC0 lor (codepoint lsr 6)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (codepoint land 0x3F)))
+    end
+    else if codepoint < 0x10000 then begin
+      Buffer.add_char buffer (Char.chr (0xE0 lor (codepoint lsr 12)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((codepoint lsr 6) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (codepoint land 0x3F)))
+    end
+    else begin
+      Buffer.add_char buffer (Char.chr (0xF0 lor (codepoint lsr 18)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((codepoint lsr 12) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor ((codepoint lsr 6) land 0x3F)));
+      Buffer.add_char buffer (Char.chr (0x80 lor (codepoint land 0x3F)))
+    end
+
+  let parse_json_string parser =
+    json_expect parser '"';
+    let text = parser.jp_text in
+    let len = String.length text in
+    let start = parser.jp_pos in
+    let rec find_end i =
+      if i >= len then json_error parser "unterminated string";
+      match text.[i] with
+      | '"' -> `Plain i
+      | '\\' -> `Escaped i
+      | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
+      | _ -> find_end (i + 1)
+    in
+    match find_end start with
+    | `Plain end_pos ->
+        parser.jp_pos <- end_pos + 1;
+        String.sub text start (end_pos - start)
+    | `Escaped first_escape ->
+        let buffer = Buffer.create ((first_escape - start) + 16) in
+        let flush_chunk chunk_start end_pos =
+          if end_pos > chunk_start then
+            Buffer.add_substring buffer text chunk_start (end_pos - chunk_start)
+        in
+        let parse_unicode_escape pos =
+          let code = json_hex_value parser pos in
+          pos + 4, code
+        in
+        let rec loop i chunk_start =
+          if i >= len then json_error parser "unterminated string";
+          match text.[i] with
+          | '"' ->
+              flush_chunk chunk_start i;
+              parser.jp_pos <- i + 1;
+              Buffer.contents buffer
+          | '\\' ->
+              flush_chunk chunk_start i;
+              if i + 1 >= len then json_error parser "unterminated escape";
+              let next =
+                match text.[i + 1] with
+                | '"' -> Buffer.add_char buffer '"'; i + 2
+                | '\\' -> Buffer.add_char buffer '\\'; i + 2
+                | '/' -> Buffer.add_char buffer '/'; i + 2
+                | 'b' -> Buffer.add_char buffer '\b'; i + 2
+                | 'f' -> Buffer.add_char buffer '\012'; i + 2
+                | 'n' -> Buffer.add_char buffer '\n'; i + 2
+                | 'r' -> Buffer.add_char buffer '\r'; i + 2
+                | 't' -> Buffer.add_char buffer '\t'; i + 2
+                | 'u' ->
+                    let after_high, code = parse_unicode_escape (i + 2) in
+                    if code >= 0xD800 && code <= 0xDBFF then begin
+                      if after_high + 1 >= len
+                         || text.[after_high] <> '\\'
+                         || text.[after_high + 1] <> 'u'
+                      then json_error parser "missing low surrogate escape";
+                      let after_low, low = parse_unicode_escape (after_high + 2) in
+                      if low < 0xDC00 || low > 0xDFFF then
+                        json_error parser "invalid low surrogate escape";
+                      let codepoint =
+                        0x10000 + ((code - 0xD800) lsl 10) + low - 0xDC00
+                      in
+                      add_utf8_raw buffer codepoint;
+                      after_low
+                    end
+                    else begin
+                      (* Yojson preserves a lone low surrogate as its three-byte
+                         UTF-8 bit pattern even though it is not a scalar. *)
+                      add_utf8_raw buffer code;
+                      after_high
+                    end
+                | _ -> json_error parser "invalid escape"
+              in
+              loop next next
+          | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
+          | _ -> loop (i + 1) chunk_start
+        in
+        loop first_escape start
+
+  let parse_json_number parser =
+    let text = parser.jp_text in
+    let len = String.length text in
+    let start = parser.jp_pos in
+    if json_peek parser = '-' then parser.jp_pos <- parser.jp_pos + 1;
+    let digit_start = parser.jp_pos in
+    if (not (json_eof parser)) && json_peek parser = '0' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      if (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' then
+        json_error parser "leading zero in number"
+    end
+    else
+      while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
+        parser.jp_pos <- parser.jp_pos + 1
+      done;
+    if parser.jp_pos = digit_start then begin
+      if String.sub text start (min 3 (len - start)) = "NaN" then begin
+        parser.jp_pos <- start + 3;
+        number_value nan
+      end
+      else if String.sub text start (min 8 (len - start)) = "Infinity" then begin
+        parser.jp_pos <- start + 8;
+        number_value infinity
+      end
+      else if String.sub text start (min 9 (len - start)) = "-Infinity" then begin
+        parser.jp_pos <- start + 9;
+        number_value neg_infinity
+      end
+      else json_error parser "invalid number"
+    end
+    else begin
+      let floating = ref false in
+      if (not (json_eof parser)) && json_peek parser = '.' then begin
+        floating := true;
+        parser.jp_pos <- parser.jp_pos + 1;
+        let fraction_start = parser.jp_pos in
+        while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
+          parser.jp_pos <- parser.jp_pos + 1
+        done;
+        if parser.jp_pos = fraction_start then json_error parser "invalid number fraction"
+      end;
+      if (not (json_eof parser)) && (json_peek parser = 'e' || json_peek parser = 'E') then begin
+        floating := true;
+        parser.jp_pos <- parser.jp_pos + 1;
+        if json_peek parser = '+' || json_peek parser = '-' then
+          parser.jp_pos <- parser.jp_pos + 1;
+        let exponent_start = parser.jp_pos in
+        while (not (json_eof parser)) && json_peek parser >= '0' && json_peek parser <= '9' do
+          parser.jp_pos <- parser.jp_pos + 1
+        done;
+        if parser.jp_pos = exponent_start then json_error parser "invalid number exponent"
+      end;
+      let token = String.sub text start (parser.jp_pos - start) in
+      if !floating then (
+        match float_of_string_opt token with
+        | Some value -> number_value value
+        | None -> json_error parser "invalid float")
+      else transit_int token
+    end
+
+  let copy_read_context context =
+    (Hashtbl.copy context.cache, context.next_cache_index)
+
+  let restore_read_context context (cache, next_index) =
+    Hashtbl.clear context.cache;
+    Hashtbl.iter (Hashtbl.add context.cache) cache;
+    context.next_cache_index <- next_index
+
+  let array_tail_has_exactly_two_elements text start =
+    (* [start] is just after the first array element. Count only top-level
+       commas through the matching close; exactly one means the array has the
+       two-element tagged-frame shape. This is a lexical lookahead only, so it
+       has no Transit cache side effects. *)
+    let len = String.length text in
+    let depth = ref 1 in
+    let commas = ref 0 in
+    let i = ref start in
+    let string_open = ref false in
+    while !depth > 0 && !i < len && !commas < 2 do
+      if !string_open then begin
+        match text.[!i] with
+        | '\\' -> i := min len (!i + 2)
+        | '"' ->
+            string_open := false;
+            i := !i + 1
+        | _ -> i := !i + 1
+      end
+      else begin
+        match text.[!i] with
+        | '"' ->
+            string_open := true;
+            i := !i + 1
+        | '[' | '{' ->
+            depth := !depth + 1;
+            i := !i + 1
+        | ']' | '}' ->
+            depth := !depth - 1;
+            i := !i + 1
+        | ',' ->
+            if !depth = 1 then commas := !commas + 1;
+            i := !i + 1
+        | _ -> i := !i + 1
+      end
+    done;
+    !depth = 0 && !commas = 1
+
+  let rec parse_value context parser =
+    json_skip_ws parser;
+    if json_eof parser then json_error parser "unexpected end of input";
+    match json_peek parser with
+    | '"' -> decode_tagged_string context (parse_json_string parser)
+    | '[' -> parse_array context parser
+    | '{' -> parse_object context parser
+    | 't' ->
+        json_expect_literal parser "true";
+        Bool true
+    | 'f' ->
+        json_expect_literal parser "false";
+        Bool false
+    | 'n' ->
+        json_expect_literal parser "null";
+        Null
+    | '-' | '0' .. '9' | 'N' | 'I' -> parse_json_number parser
+    | _ -> json_error parser "invalid JSON value"
+
+  and parse_plain_array context parser =
+    (* The opening bracket is already consumed. *)
+    json_skip_ws parser;
+    if json_peek parser = ']' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      Array []
+    end
+    else begin
+      let[@tail_mod_cons] rec elements () =
+        let value = parse_value context parser in
+        json_skip_ws parser;
+        match json_peek parser with
+        | ',' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            value :: elements ()
+        | ']' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            [ value ]
+        | _ -> raise (Decode_error (Printf.sprintf "expected array separator at JSON byte %d" parser.jp_pos))
+      in
+      Array (elements ())
+    end
+
+  and parse_map_key_value context parser =
+    json_skip_ws parser;
+    if json_peek parser = '"' then decode_map_key context (parse_json_string parser)
+    else parse_value context parser
+
+  and parse_string_key_map context parser =
+    (* The array marker [^ ] is already consumed. *)
+    let[@tail_mod_cons] rec entries () =
+      let key = parse_map_key_value context parser in
+      json_skip_ws parser;
+      json_expect parser ',';
+      let value = parse_value context parser in
+      json_skip_ws parser;
+      match json_peek parser with
+      | ',' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          (key, value) :: entries ()
+      | ']' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          [ key, value ]
+      | _ -> raise (Decode_error (Printf.sprintf "expected map separator at JSON byte %d" parser.jp_pos))
+    in
+    Map (entries ())
+
+  and parse_flat_map context parser =
+    (* Used by ~#cmap: keys are regular transit values. *)
+    json_skip_ws parser;
+    if json_peek parser = ']' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      Map []
+    end
+    else begin
+      let[@tail_mod_cons] rec entries () =
+        let key = parse_value context parser in
+        json_skip_ws parser;
+        json_expect parser ',';
+        let value = parse_value context parser in
+        json_skip_ws parser;
+        match json_peek parser with
+        | ',' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            (key, value) :: entries ()
+        | ']' ->
+            parser.jp_pos <- parser.jp_pos + 1;
+            [ key, value ]
+        | _ -> raise (Decode_error (Printf.sprintf "expected cmap separator at JSON byte %d" parser.jp_pos))
+      in
+      Map (entries ())
+    end
+
+  and parse_tagged_array_value context parser tag =
+    json_skip_ws parser;
+    match tag, json_peek parser with
+    | "~#set", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> Set values
+         | _ -> assert false)
+    | "~#list", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> List values
+         | _ -> assert false)
+    | "~#cmap", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        parse_flat_map context parser
+    | _ ->
+        Tagged (String.sub tag 2 (String.length tag - 2), parse_value context parser)
+
+  and parse_array context parser =
+    json_expect parser '[';
+    json_skip_ws parser;
+    if json_peek parser = ']' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      Array []
+    end
+    else if json_peek parser <> '"' then parse_plain_array context parser
+    else begin
+      let after_open = parser.jp_pos in
+      let first = parse_json_string parser in
+      if first = "^ " then begin
+        json_skip_ws parser;
+        (match json_peek parser with
+         | ']' ->
+             parser.jp_pos <- parser.jp_pos + 1;
+             Map []
+         | ',' ->
+             parser.jp_pos <- parser.jp_pos + 1;
+             parse_string_key_map context parser
+         | _ -> json_error parser "expected map entries")
+      end
+      else if not (array_tail_has_exactly_two_elements parser.jp_text parser.jp_pos) then begin
+        parser.jp_pos <- after_open;
+        parse_plain_array context parser
+      end
+      else begin
+        let tagged_or_singleton =
+          if first = "~#'" then Some `Singleton
+          else Option.map (fun tag -> `Tagged tag) (array_tag context first)
+        in
+        match tagged_or_singleton with
+        | None ->
+            parser.jp_pos <- after_open;
+            parse_plain_array context parser
+        | Some kind ->
+            json_skip_ws parser;
+            json_expect parser ',';
+            let result =
+              match kind with
+              | `Singleton -> parse_value context parser
+              | `Tagged tag -> parse_tagged_array_value context parser tag
+            in
+            json_skip_ws parser;
+            json_expect parser ']';
+            result
+      end
+    end
+
+  and parse_verbose_tagged_value context parser tag =
+    json_skip_ws parser;
+    match tag, json_peek parser with
+    | "~#'", _ -> parse_value context parser
+    | "~#set", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> Set values
+         | _ -> assert false)
+    | "~#list", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        (match parse_plain_array context parser with
+         | Array values -> List values
+         | _ -> assert false)
+    | "~#cmap", '[' ->
+        parser.jp_pos <- parser.jp_pos + 1;
+        parse_flat_map context parser
     | _ when String.length tag > 2 ->
-        Tagged (String.sub tag 2 (String.length tag - 2), value_of_yojson context value)
+        Tagged (String.sub tag 2 (String.length tag - 2), parse_value context parser)
     | _ -> decode_error ("invalid Transit verbose tag: " ^ tag)
 
-  let of_string text =
+  and parse_object context parser =
+    json_expect parser '{';
+    json_skip_ws parser;
+    if json_peek parser = '}' then begin
+      parser.jp_pos <- parser.jp_pos + 1;
+      Map []
+    end
+    else begin
+      let object_start = parser.jp_pos in
+      let snapshot = copy_read_context context in
+      let first_key = parse_json_string parser in
+      json_skip_ws parser;
+      json_expect parser ':';
+      let verbose_tag =
+        if String.length first_key > 2
+           && first_key.[0] = '~'
+           && first_key.[1] = '#'
+        then Some first_key
+        else None
+      in
+      match verbose_tag with
+      | Some tag ->
+          let value = parse_verbose_tagged_value context parser tag in
+          json_skip_ws parser;
+          if json_peek parser = '}' then begin
+            parser.jp_pos <- parser.jp_pos + 1;
+            value
+          end
+          else begin
+            restore_read_context context snapshot;
+            parser.jp_pos <- object_start;
+            parse_object_entries context parser
+          end
+      | None ->
+          restore_read_context context snapshot;
+          parser.jp_pos <- object_start;
+          parse_object_entries context parser
+    end
+
+  and parse_object_entries context parser =
+    let[@tail_mod_cons] rec entries () =
+      let key = parse_json_string parser in
+      json_skip_ws parser;
+      json_expect parser ':';
+      let key = decode_map_key context key in
+      let value = parse_value context parser in
+      json_skip_ws parser;
+      match json_peek parser with
+      | ',' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          json_skip_ws parser;
+          (key, value) :: entries ()
+      | '}' ->
+          parser.jp_pos <- parser.jp_pos + 1;
+          [ key, value ]
+      | _ -> raise (Decode_error (Printf.sprintf "expected object separator at JSON byte %d" parser.jp_pos))
+    in
+    Map (entries ())
+
+  let direct_of_string text =
     protect_decode (fun () ->
-        text |> Yojson.Safe.from_string |> value_of_yojson (make_read_context ()))
+        let context = make_read_context () in
+        let parser = { jp_text = text; jp_pos = 0 } in
+        let value = parse_value context parser in
+        json_skip_ws parser;
+        if not (json_eof parser) then json_error parser "trailing input";
+        value)
+
+
+  let of_string = direct_of_string
 end
