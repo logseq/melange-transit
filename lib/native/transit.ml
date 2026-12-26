@@ -721,7 +721,16 @@ module Json = struct
         match float_of_string_opt token with
         | Some value -> number_value value
         | None -> json_error parser "invalid float")
-      else transit_int token
+      else (
+        match int_of_string_opt token with
+        | Some value
+          when value >= (-2_147_483_647) - 1 && value <= 2_147_483_647 ->
+            Int value
+        | Some value -> number_value (Float.of_int value)
+        | None -> (
+            match float_of_string_opt token with
+            | Some value -> number_value value
+            | None -> json_error parser "invalid integer"))
     end
 
   let copy_read_context context =

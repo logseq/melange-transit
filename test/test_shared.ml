@@ -234,6 +234,8 @@ module Make (Json : Json) = struct
        Array [ Date 123_456_789L ]);
       ("read-int64-tag", "[\"~i9007199254740992\"]",
        Array [ Int64 9_007_199_254_740_992L ]);
+      ("read-bare-wide-int-rounds", "[9007199254740993]",
+       Array [ Int64 9_007_199_254_740_992L ]);
       ("read-special-scalars",
        "[\"~n12345678901234567890\",\"~f123.456\",\"~u531a379e-31bb-4ce1-8690-158dceb64be6\",\"~rhttps://example.com\"]",
        Array
