@@ -64,9 +64,21 @@ let test_duplicate_keys_keep_first_representation () =
   Runner.check_string "duplicate keys keep the first key representation"
     "[\"^ \",\"~d0.0\",\"negative-zero\"]" encoded
 
+
+let test_cached_collection_tag_payload () =
+  let open Transit_native.Transit.Json in
+  Runner.check_value "cached collection tag payload"
+    (Array
+       [
+         List [ Int 0 ];
+         List [ String "~#list"; String "x" ];
+       ])
+    (of_string "[[\"~#list\",[0]],[\"^0\",[\"^0\",\"x\"]]]")
+
 let () =
   Runner.run_fixed ();
   Runner.run_random_output "native";
   test_incremental_writer_cache ();
   test_incremental_writer_map_keys ();
-  test_duplicate_keys_keep_first_representation ()
+  test_duplicate_keys_keep_first_representation ();
+  test_cached_collection_tag_payload ()
