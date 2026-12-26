@@ -20,7 +20,6 @@ module Json = struct
     values : (string, string) Hashtbl.t;
     keyword_tokens : (string, string) Hashtbl.t;
     symbol_tokens : (string, string) Hashtbl.t;
-    tag_tokens : (string, string) Hashtbl.t;
     mutable next_index : int;
   }
 
@@ -43,7 +42,6 @@ module Json = struct
       values = Hashtbl.create 16;
       keyword_tokens = Hashtbl.create 16;
       symbol_tokens = Hashtbl.create 16;
-      tag_tokens = Hashtbl.create 8;
       next_index = 0;
     }
   let make_write_context mode = { mode; cache = make_cache () }
@@ -83,7 +81,6 @@ module Json = struct
       Hashtbl.clear cache.values;
       Hashtbl.clear cache.keyword_tokens;
       Hashtbl.clear cache.symbol_tokens;
-      Hashtbl.clear cache.tag_tokens;
       cache.next_index <- 0)
 
   let cache_reference_token index = "^" ^ base44_encode index
@@ -413,8 +410,7 @@ module Json = struct
   let write_fragment writer buffer value = write_value writer buffer value
 
   let write_tag writer buffer tag =
-    write_json_string buffer
-      (write_prefixed_cache_token writer "~#" writer.cache.tag_tokens tag)
+    write_json_string buffer (write_cache_any writer ("~#" ^ tag))
 
   let write_root ?mode buffer value =
     let context = make_write_context (Option.value mode ~default:Normal) in

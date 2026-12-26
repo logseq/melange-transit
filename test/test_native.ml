@@ -20,10 +20,14 @@ let test_incremental_writer_cache () =
   Buffer.add_char buffer '[';
   write_tag writer buffer "point";
   Buffer.add_char buffer ',';
-  write_fragment writer buffer (Array []);
+  let inner = Tagged ("point", Array []) in
+  write_fragment writer buffer inner;
   Buffer.add_char buffer ']';
+  let nested = Tagged ("point", inner) in
+  Runner.check_string "incremental and nested tags share cache entries"
+    (to_string nested) (Buffer.contents buffer);
   Runner.check_value "incremental writer writes cached tags"
-    (Tagged ("point", Array []))
+    nested
     (of_string (Buffer.contents buffer))
 
 let test_incremental_writer_map_keys () =
