@@ -553,22 +553,30 @@ module Json = struct
     then json_error parser ("invalid JSON literal, expected " ^ literal);
     parser.jp_pos <- parser.jp_pos + len
 
+  let rec json_hex_value_loop parser end_offset acc i =
+    if i > end_offset then acc
+    else
+      let digit =
+        match parser.jp_text.[i] with
+        | '0' .. '9' as c -> Char.code c - Char.code '0'
+        | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
+        | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
+        | _ -> json_error parser "invalid unicode escape"
+      in
+      json_hex_value_loop parser end_offset ((acc lsl 4) lor digit) (i + 1)
+
   let json_hex_value parser offset =
     if offset + 4 > String.length parser.jp_text then
       json_error parser "unterminated unicode escape";
-    let rec loop acc i =
-      if i > offset + 3 then acc
-      else
-        let digit =
-          match parser.jp_text.[i] with
-          | '0' .. '9' as c -> Char.code c - Char.code '0'
-          | 'a' .. 'f' as c -> Char.code c - Char.code 'a' + 10
-          | 'A' .. 'F' as c -> Char.code c - Char.code 'A' + 10
-          | _ -> json_error parser "invalid unicode escape"
-        in
-        loop ((acc lsl 4) lor digit) (i + 1)
-    in
-    loop 0 offset
+    json_hex_value_loop parser (offset + 3) 0 offset
+
+  let rec json_string_find_end parser text len i =
+    if i >= len then json_error parser "unterminated string";
+    match text.[i] with
+    | '"' -> i + 1
+    | '\\' -> -(i + 1)
+    | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
+    | _ -> json_string_find_end parser text len (i + 1)
 
   let add_utf8_raw buffer codepoint =
     if codepoint < 0x80 then Buffer.add_char buffer (Char.chr codepoint)
@@ -593,15 +601,7 @@ module Json = struct
     let text = parser.jp_text in
     let len = String.length text in
     let start = parser.jp_pos in
-    let rec find_end i =
-      if i >= len then json_error parser "unterminated string";
-      match text.[i] with
-      | '"' -> i + 1
-      | '\\' -> -(i + 1)
-      | c when Char.code c < 0x20 -> json_error parser "unescaped control character"
-      | _ -> find_end (i + 1)
-    in
-    let end_marker = find_end start in
+    let end_marker = json_string_find_end parser text len start in
     if end_marker > 0 then begin
       let end_pos = end_marker - 1 in
       parser.jp_pos <- end_pos + 1;
