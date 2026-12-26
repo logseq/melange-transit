@@ -523,7 +523,11 @@ module Json = struct
       let value = decode_tagged_string ~cache_token:false context key in
       read_cache_value context key value
 
-  type json_parser = { jp_text : string; mutable jp_pos : int }
+  type json_parser =
+    { jp_text : string
+    ; mutable jp_pos : int
+    ; jp_array_shapes : (int, int * int) Hashtbl.t
+    }
 
   let json_error parser message =
     decode_error (Printf.sprintf "%s at JSON byte %d" message parser.jp_pos)
@@ -763,43 +767,101 @@ module Json = struct
     Hashtbl.iter (Hashtbl.add context.cache) cache;
     context.next_cache_index <- next_index
 
-  let array_tail_has_exactly_two_elements text start =
-    (* [start] is just after the first array element. Count only top-level
-       commas through the matching close; exactly one means the array has the
-       two-element tagged-frame shape. This is a lexical lookahead only, so it
-       has no Transit cache side effects. *)
+  let rec lex_skip_ws text pos =
+    if pos < String.length text then
+      match text.[pos] with
+      | ' ' | '\t' | '\n' | '\r' -> lex_skip_ws text (pos + 1)
+      | _ -> pos
+    else pos
+
+  and lex_skip_string text pos =
     let len = String.length text in
-    let depth = ref 1 in
-    let commas = ref 0 in
-    let i = ref start in
-    let string_open = ref false in
-    while !depth > 0 && !i < len && !commas < 2 do
-      if !string_open then begin
-        match text.[!i] with
-        | '\\' -> i := min len (!i + 2)
-        | '"' ->
-            string_open := false;
-            i := !i + 1
-        | _ -> i := !i + 1
-      end
+    let rec loop i =
+      if i >= len then i
+      else
+        match text.[i] with
+        | '\\' -> loop (min len (i + 2))
+        | '"' -> i + 1
+        | _ -> loop (i + 1)
+    in
+    loop (pos + 1)
+
+  and lex_skip_atom text pos =
+    let len = String.length text in
+    let rec loop i =
+      if i >= len then i
+      else
+        match text.[i] with
+        | ' ' | '\t' | '\n' | '\r' | ',' | ']' | '}' -> i
+        | _ -> loop (i + 1)
+    in
+    loop pos
+
+  and lex_skip_value parser pos =
+    let text = parser.jp_text in
+    let pos = lex_skip_ws text pos in
+    if pos >= String.length text then pos
+    else
+      match text.[pos] with
+      | '"' -> lex_skip_string text pos
+      | '[' ->
+          let _, end_pos = lex_array_shape parser pos in
+          end_pos
+      | '{' -> lex_skip_object parser pos
+      | _ -> lex_skip_atom text pos
+
+  and lex_skip_object parser pos =
+    let text = parser.jp_text in
+    let len = String.length text in
+    let rec entries pos =
+      let pos = lex_skip_ws text pos in
+      if pos >= len then pos
+      else if text.[pos] = '}' then pos + 1
       else begin
-        match text.[!i] with
-        | '"' ->
-            string_open := true;
-            i := !i + 1
-        | '[' | '{' ->
-            depth := !depth + 1;
-            i := !i + 1
-        | ']' | '}' ->
-            depth := !depth - 1;
-            i := !i + 1
-        | ',' ->
-            if !depth = 1 then commas := !commas + 1;
-            i := !i + 1
-        | _ -> i := !i + 1
+        let pos =
+          if text.[pos] = '"' then lex_skip_string text pos
+          else lex_skip_value parser pos
+        in
+        let pos = lex_skip_ws text pos in
+        let pos = if pos < len && text.[pos] = ':' then pos + 1 else pos in
+        let pos = lex_skip_value parser pos in
+        let pos = lex_skip_ws text pos in
+        if pos < len && text.[pos] = ',' then entries (pos + 1)
+        else if pos < len && text.[pos] = '}' then pos + 1
+        else pos
       end
-    done;
-    !depth = 0 && !commas = 1
+    in
+    entries (pos + 1)
+
+  and lex_array_shape parser open_pos =
+    match Hashtbl.find_opt parser.jp_array_shapes open_pos with
+    | Some shape -> shape
+    | None ->
+        let text = parser.jp_text in
+        let len = String.length text in
+        let first_pos = lex_skip_ws text (open_pos + 1) in
+        let count, end_pos =
+          if first_pos >= len then 0, first_pos
+          else if text.[first_pos] = ']' then 0, first_pos + 1
+          else begin
+            let rec elements pos count =
+              let pos = lex_skip_value parser pos in
+              let count = count + 1 in
+              let pos = lex_skip_ws text pos in
+              if pos < len && text.[pos] = ',' then elements (pos + 1) count
+              else if pos < len && text.[pos] = ']' then count, pos + 1
+              else count, pos
+            in
+            elements first_pos 0
+          end
+        in
+        let shape = count, end_pos in
+        if first_pos < len && text.[first_pos] = '"' then
+          Hashtbl.replace parser.jp_array_shapes open_pos shape;
+        shape
+
+  let array_has_exactly_two_elements parser open_pos =
+    fst (lex_array_shape parser open_pos) = 2
 
   let rec parse_value context parser =
     json_skip_ws parser;
@@ -946,10 +1008,10 @@ module Json = struct
     in
     elements ()
 
-  and parse_cache_tag_array context parser after_open tag =
+  and parse_cache_tag_array context parser after_open array_open tag =
     json_skip_ws parser;
     if tag = "~#set" || tag = "~#list" || tag = "~#cmap" then begin
-      if array_tail_has_exactly_two_elements parser.jp_text parser.jp_pos then begin
+      if array_has_exactly_two_elements parser array_open then begin
         json_expect parser ',';
         let value = parse_tagged_array_value context parser tag in
         json_skip_ws parser;
@@ -987,6 +1049,7 @@ module Json = struct
     value
 
   and parse_array context parser =
+    let array_open = parser.jp_pos in
     json_expect parser '[';
     json_skip_ws parser;
     if json_peek parser = ']' then begin
@@ -1023,7 +1086,7 @@ module Json = struct
       then parse_raw_tagged_array context parser (read_cache_tag context first)
       else if String.length first > 1 && Char.equal first.[0] '^' then
         match array_tag context first with
-        | Some tag -> parse_cache_tag_array context parser after_open tag
+        | Some tag -> parse_cache_tag_array context parser after_open array_open tag
         | None ->
             parser.jp_pos <- after_open;
             parse_plain_array context parser
@@ -1115,7 +1178,9 @@ module Json = struct
   let direct_of_string text =
     protect_decode (fun () ->
         let context = make_read_context () in
-        let parser = { jp_text = text; jp_pos = 0 } in
+        let parser =
+          { jp_text = text; jp_pos = 0; jp_array_shapes = Hashtbl.create 8 }
+        in
         let value = parse_value context parser in
         json_skip_ws parser;
         if not (json_eof parser) then json_error parser "trailing input";
