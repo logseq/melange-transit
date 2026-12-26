@@ -40,6 +40,24 @@ let json = Json.to_string payload
 let decoded = Json.of_string json
 ```
 
+For large native documents, the backend can write fragments directly into a
+caller-provided `Buffer.t` while preserving the Transit string cache across the
+whole document. The caller owns the surrounding JSON delimiters; use
+`write_map_key` rather than `write_fragment` when assembling stringable map keys
+manually, and `write_tag` when writing a tag before streaming its representation.
+Compound map keys need Transit complex-map representation instead:
+
+```ocaml
+let writer = Json.make_writer () in
+let buffer = Buffer.create 4096 in
+Buffer.add_char buffer '[';
+Json.write_fragment writer buffer (Json.Keyword "color");
+Buffer.add_char buffer ',';
+Json.write_fragment writer buffer (Json.Keyword "color");
+Buffer.add_char buffer ']';
+let json = Buffer.contents buffer
+```
+
 Normal JSON mode uses `transit.writer("json")`. Verbose mode uses
 `transit.writer("json-verbose")`:
 
